@@ -7,6 +7,8 @@ use tensa_ops::SharedBf16Ops;
 #[cfg(feature = "cuda")]
 use tensa_ops::cuda::SharedBf16Ops;
 
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+use crate::context::MetalTier;
 use crate::{
     MetalError,
     context::{
@@ -17,10 +19,23 @@ use crate::{
 
 type Pso = ComputePipeline;
 
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+fn use_m2_max_tiles(device: &str, tier: MetalTier) -> bool {
+    tier == MetalTier::Metal3 && device == "Apple M2 Max"
+}
+
+// CFG packs two 11-token sequences. Only QKV, output, gate/up and down were benchmarked.
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+fn is_dit_projection(m: usize, k: usize, n: usize) -> bool {
+    m == 22 && matches!((k, n), (1024, 2560 | 8192) | (2048 | 4096, 1024))
+}
+
 /// Pre-compiled Metal compute pipelines and safe dispatchers for VoxCPM2 inference.
 pub struct MetalOps {
     ctx: Arc<MetalContext>,
     shared: SharedBf16Ops,
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    m2_max_tiles: bool,
     fsq_tanh_round_bf16: Pso,
     masked_blend_bf16: Pso,
     mask_rows_bf16: Pso,
@@ -58,6 +73,8 @@ impl MetalOps {
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self, MetalError> {
         let shared = SharedBf16Ops::for_runtime(&ctx)?;
         Ok(Self {
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            m2_max_tiles: use_m2_max_tiles(&ctx.device_name(), ctx.tier()),
             fsq_tanh_round_bf16: ctx.pipeline("fsq_tanh_round_bf16")?,
             masked_blend_bf16: ctx.pipeline("masked_blend_bf16")?,
             mask_rows_bf16: ctx.pipeline("mask_rows_bf16")?,
@@ -103,6 +120,13 @@ impl MetalOps {
         let k = w.in_features();
         let n = w.out_features();
         match w {
+            #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+            LinearWeight::Bf16 {
+                weight, bias: None, ..
+            } if self.m2_max_tiles && is_dit_projection(m, k, n) => {
+                self.shared
+                    .linear_bf16_32x32(batch, x, weight, y, [m, k, n])?;
+            }
             LinearWeight::Bf16 { weight, bias, .. } => {
                 self.shared
                     .linear_bf16(batch, x, weight, bias.as_ref(), y, m, k, n, true)?;
@@ -1176,6 +1200,37 @@ mod tests {
     use half::bf16;
 
     use super::*;
+
+    #[test]
+    fn test_should_limit_narrow_tiles_to_m2_max_dit_projections() {
+        let enabled = use_m2_max_tiles("Apple M2 Max", MetalTier::Metal3);
+        assert!(enabled);
+        for device in [
+            "Apple M2",
+            "Apple M2 Pro",
+            "Apple M2 Ultra",
+            "Apple M3 Max",
+            "Apple M5 Max",
+        ] {
+            assert!(!use_m2_max_tiles(device, MetalTier::Metal3));
+        }
+        for tier in [MetalTier::Metal2Compat, MetalTier::Metal4Nax] {
+            assert!(!use_m2_max_tiles("Apple M2 Max", tier));
+        }
+        for (k, n) in [(1024, 2560), (2048, 1024), (1024, 8192), (4096, 1024)] {
+            assert!(is_dit_projection(22, k, n));
+            for (rows, inputs, outputs) in [
+                (21, k, n),
+                (23, k, n),
+                (22, k - 1, n),
+                (22, k + 1, n),
+                (22, k, n - 1),
+                (22, k, n + 1),
+            ] {
+                assert!(!is_dit_projection(rows, inputs, outputs));
+            }
+        }
+    }
 
     fn det_vec(len: usize, scale: f32, seed: u64) -> Vec<f32> {
         let mut s = 0x517c_c1b7_2722_0a95_u64 ^ seed;

@@ -75,6 +75,13 @@ impl SharedOpsLibrary {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bf16Dispatch {
+    Auto,
+    NoNax,
+    Tile32x32,
+}
+
 /// Pre-compiled shared BF16 + MLX affine Q8/Q4 Metal compute pipelines and typed dispatchers.
 ///
 /// Consumed by `voxcpm-metal-runtime`, `cohere-transcribe-metal-runtime`, and future BF16 models.
@@ -276,6 +283,50 @@ impl SharedBf16Ops {
         n: usize,
         allow_nax: bool,
     ) -> Result<()> {
+        let dispatch = if allow_nax {
+            Bf16Dispatch::Auto
+        } else {
+            Bf16Dispatch::NoNax
+        };
+        self.encode_linear_bf16(batch, x, weight, bias, y, [m, k, n], dispatch)
+    }
+
+    /// Encodes a bias-free BF16 projection with 32×32 GEMM tiles for measured small batches.
+    /// The shape is `[M, K, N]`. Rows 1–4 still use the GEMV kernels.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::InvalidArgs`] for dimension overflow or undersized buffers.
+    ///
+    /// ```no_run
+    /// # use tensa_ops::metal::SharedBf16Ops;
+    /// # use tensa_metal::{ScopedBatch, SharedBuffer};
+    /// # fn project(ops: &SharedBf16Ops, batch: &ScopedBatch, x: &SharedBuffer,
+    /// #            w: &SharedBuffer, y: &SharedBuffer) -> tensa_core::Result<()> {
+    /// ops.linear_bf16_32x32(batch, x.as_slice(), w, y.as_slice(), [22, 1024, 2560])
+    /// # }
+    /// ```
+    pub fn linear_bf16_32x32(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        y: BufferSlice<'_>,
+        shape: [usize; 3],
+    ) -> Result<()> {
+        self.encode_linear_bf16(batch, x, weight, None, y, shape, Bf16Dispatch::Tile32x32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_linear_bf16(
+        &self,
+        batch: &ScopedBatch,
+        x: BufferSlice<'_>,
+        weight: &SharedBuffer,
+        bias: Option<&SharedBuffer>,
+        y: BufferSlice<'_>,
+        [m, k, n]: [usize; 3],
+        dispatch: Bf16Dispatch,
+    ) -> Result<()> {
         check_bf16_bounds("linear_bf16.x", x, m, k)?;
         check_bf16_bounds("linear_bf16.y", y, m, n)?;
         let w_need = checked_bf16_bytes("linear_bf16.weight", n, k)?;
@@ -330,7 +381,9 @@ impl SharedBf16Ops {
             batch.set_bytes(6, &n_u);
             batch.set_bytes(7, &has_bias);
             batch.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1));
-        } else if allow_nax && let Some(nax_32) = &self.bf16_gemm_nax {
+        } else if dispatch == Bf16Dispatch::Auto
+            && let Some(nax_32) = &self.bf16_gemm_nax
+        {
             let (pso, grid) = if m <= 8
                 && k >= 256
                 && let Some(p) = &self.bf16_gemm_nax_splitk_bm8
@@ -376,9 +429,10 @@ impl SharedBf16Ops {
             batch.set_bytes(7, &has_bias);
             batch.dispatch_threadgroups(grid, (128, 1, 1));
         } else {
-            let (pso, grid) = if m >= 64 && n >= 64 && (m.is_multiple_of(64) || m % 64 > 32) {
+            let wide = dispatch != Bf16Dispatch::Tile32x32 && n >= 64;
+            let (pso, grid) = if wide && m >= 64 && (m.is_multiple_of(64) || m % 64 > 32) {
                 (&self.bf16_gemm_bm64, (n.div_ceil(64), m.div_ceil(64), 1))
-            } else if m >= 17 && n >= 64 {
+            } else if wide && m >= 17 {
                 (
                     &self.bf16_gemm_bm32_bn64,
                     (n.div_ceil(64), m.div_ceil(32), 1),
@@ -1623,6 +1677,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_should_match_default_bf16_bits_and_preserve_tile_edges() -> Result<()> {
+        let rt = ModelMetalRuntime::open_metal3(&TENSA_OPS_METALLIB, "bf16_gemm")?;
+        let ops = SharedBf16Ops::for_runtime(&rt)?;
+        // The four VoxCPM2 projections, plus partial K, M and N tiles on either side
+        // of the 32-row and 64-column boundaries.
+        for [m, k, n] in [
+            [22, 1024, 2560],
+            [22, 2048, 1024],
+            [22, 1024, 8192],
+            [22, 4096, 1024],
+            [21, 1023, 1025],
+            [23, 1025, 1023],
+            [31, 63, 63],
+            [32, 64, 64],
+            [33, 65, 65],
+        ] {
+            let values = |len, period| {
+                (0..len)
+                    .map(|i| bf16::from_f32((i % period) as f32 * 0.01 - 0.08).to_bits())
+                    .collect::<Vec<_>>()
+            };
+            let x = rt.buffer_from_slice(&values(m * k, 19))?;
+            let w = rt.buffer_from_slice(&values(n * k, 17))?;
+            let baseline = rt.alloc_buffer(m * n * 2)?;
+            let guard = bf16::NAN.to_bits();
+            let tiled = rt.buffer_from_slice(&vec![guard; m * n + 8])?;
+            let batch = rt.begin_batch()?;
+            ops.linear_bf16(
+                &batch,
+                x.as_slice(),
+                &w,
+                None,
+                baseline.as_slice(),
+                m,
+                k,
+                n,
+                true,
+            )?;
+            ops.linear_bf16_32x32(
+                &batch,
+                x.as_slice(),
+                &w,
+                tiled.subslice(8, m * n * 2)?,
+                [m, k, n],
+            )?;
+            batch.commit_and_wait()?;
+
+            let expected = baseline.read_vec::<u16>(0, m * n)?;
+            let actual = tiled.read_vec::<u16>(0, m * n + 8)?;
+            assert_eq!(&actual[..4], &[guard; 4]);
+            assert_eq!(&actual[4 + m * n..], &[guard; 4]);
+            for (index, (&got, want)) in actual[4..].iter().zip(expected).enumerate() {
+                assert_eq!(got, want, "{m}x{k}x{n} at {index}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
