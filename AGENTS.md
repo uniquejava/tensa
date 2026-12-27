@@ -23,6 +23,7 @@ IMPORTANT: Never enter plan mode automatically!!! Never enter plan mode automati
 
 ### Development Workflow
 
+- For upstream syncs in `uniquejava/tensa`, follow the [fork rebase guide](docs/guides/upstream-merge.md). Rebase the fork commits onto the selected upstream version without a merge commit, then force-push only `origin/main` with `--force-with-lease` pinned to the verified remote tip.
 - **Latest Dependencies**: Always search the web for the latest dependencies or helm charts or resources and their current usage patterns. If doing a deep research, store the research doc in the active document backend (see *Documentation*): a Clade `research` document, or `./docs/research` locally. Search existing research there before starting new research.
 - **Automation via Makefile**:
   - Explore existing Makefile targets and use them accordingly
